@@ -78,3 +78,10 @@ def test_backend_protocol_check():
 
     dummy = DummyBackend()
     assert isinstance(dummy, InferenceBackend)
+
+
+def test_pytorch_backends_implement_batched_protocol():
+    from microgen.backends import BatchedInferenceBackend, PyTorchBackend, QuantizedPyTorchBackend
+
+    assert isinstance(PyTorchBackend(), BatchedInferenceBackend)
+    assert isinstance(QuantizedPyTorchBackend(), BatchedInferenceBackend)

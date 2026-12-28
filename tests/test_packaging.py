@@ -14,9 +14,16 @@ import microgen
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
+def _pyproject_version() -> str:
+    import tomllib
+
+    with open(ROOT_DIR / "pyproject.toml", "rb") as f:
+        return tomllib.load(f)["project"]["version"]
+
+
 def test_package_version_consistency():
     assert hasattr(microgen, "__version__")
-    assert microgen.__version__ == "1.0.2"
+    assert microgen.__version__ == _pyproject_version()
 
 
 def test_pyproject_toml_exists_and_valid():
@@ -25,7 +32,6 @@ def test_pyproject_toml_exists_and_valid():
 
     content = pyproject_path.read_text()
     assert 'name = "microgen-llm"' in content
-    assert 'version = "1.0.2"' in content
     assert 'microgen = "microgen.cli.main:main"' in content
 
 

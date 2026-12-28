@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import threading
 import time
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 
 class RequestStatus(str, Enum):
@@ -37,6 +37,24 @@ class Request:
     generated_token_ids: List[int] = field(default_factory=list)
     generated_text: str = ""
     error_message: Optional[str] = None
+    finish_reason: Optional[str] = None  # "stop" (EOS), "length" (max_new_tokens), "cancelled", "error"
+    # Set with FAILED: "invalid_request" (the request itself can never be served) or "server_error".
+    error_type: Optional[str] = None
+    # Called from the scheduler thread after new tokens or a terminal status; must not block.
+    on_update: Optional[Callable[[], None]] = field(default=None, repr=False, compare=False)
+
+    def notify(self) -> None:
+        """Invoke the progress callback, if any."""
+        if self.on_update is not None:
+            self.on_update()
+
+    def fail(self, message: str, error_type: str = "server_error") -> None:
+        """Move the request to FAILED with a diagnosable reason."""
+        self.status = RequestStatus.FAILED
+        self.error_message = message
+        self.error_type = error_type
+        self.finish_reason = "error"
+        self.finish_time = time.perf_counter()
 
     @property
     def is_finished(self) -> bool:
@@ -103,8 +121,10 @@ class RequestQueue:
         self._dirty: bool = False
 
     def enqueue(self, request: Request) -> None:
-        """Add request to queue."""
+        """Add request to queue; request IDs must be unique among requests the queue holds."""
         with self._lock:
+            if request.request_id in self._requests:
+                raise ValueError(f"Duplicate request_id {request.request_id!r}.")
             self._requests[request.request_id] = request
             self._pending_ids.append(request.request_id)
             self._dirty = True
@@ -147,12 +167,30 @@ class RequestQueue:
                     batch.append(req)
         return batch
 
+    def requeue(self, request: Request) -> None:
+        """Return an admitted-but-unscheduled request to PENDING, keeping its priority order."""
+        with self._lock:
+            request.status = RequestStatus.PENDING
+            request.start_time = None
+            self._requests[request.request_id] = request
+            if request.request_id not in self._pending_ids:
+                self._pending_ids.append(request.request_id)
+                self._dirty = True
+
+    def remove(self, request_id: str) -> None:
+        """Forget a finished request so the queue does not retain it indefinitely."""
+        with self._lock:
+            self._requests.pop(request_id, None)
+            if request_id in self._pending_ids:
+                self._pending_ids.remove(request_id)
+
     def cancel(self, request_id: str) -> bool:
         """Cancel a request by ID."""
         with self._lock:
             req = self._requests.get(request_id)
             if req and not req.is_finished:
                 req.status = RequestStatus.CANCELLED
+                req.finish_reason = "cancelled"
                 req.finish_time = time.perf_counter()
                 if request_id in self._pending_ids:
                     self._pending_ids.remove(request_id)

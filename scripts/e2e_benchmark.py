@@ -61,7 +61,7 @@ def run_e2e_benchmark(
             backend=backend,
             kv_cache_manager=kv_manager,
             max_batch_size=concurrency,
-            eos_token_id=tokenizer.eos_token_id or 50256,
+            eos_token_id=tokenizer.eos_token_id,
         )
 
         requests = []

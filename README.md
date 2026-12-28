@@ -4,65 +4,73 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-EE4C2C.svg)](https://pytorch.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-009688.svg)](https://fastapi.tiangolo.com/)
-[![Tests](https://img.shields.io/badge/tests-64%20decision%20%7C%20149%20total-brightgreen.svg)]()
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**MicroGen** (`microgen-llm` on PyPI) is a modular, hardware-aware Large Language Model (LLM) inference research framework and experimental substrate built from scratch in PyTorch. Designed to dissect memory, latency, and throughput trade-offs under controlled hardware and workload conditions, MicroGen isolates state-of-the-art serving techniques including **Physical Paged KV Allocation**, **Hash-Based Prefix Reuse**, **INT8 Weight Quantization**, **Multi-GPU Tensor Parallelism**, **Speculative Decoding**, and **Continuous Request Batching**.
+**MicroGen** (`microgen-llm` on PyPI) is a modular, hardware-aware Large Language Model (LLM) inference research framework and experimental substrate built in PyTorch on top of HuggingFace Transformers. Designed to dissect memory, latency, and throughput trade-offs under controlled hardware and workload conditions, MicroGen isolates common serving techniques including **Paged KV Storage**, **Hash-Based Prefix Reuse**, **Weight-Only INT8/FP8 Quantization**, **In-Process Tensor-Parallel Sharding**, **Speculative Decoding**, and **Continuous Request Batching**.
 
 ---
 
 ## 📌 Research Framing & Evaluation Substrate
 
-> **MicroGen**: An empirical LLM inference research substrate isolating optimization overheads, non-monotonic composition dynamics, and hardware trade-offs behind modular execution protocols. Tested via an $N=30$ repeated-trial evaluation protocol across NVIDIA Tesla T4 and P100 GPUs and open-weights model families (GPT-2, Qwen2.5, Llama-3.2).
+> **MicroGen**: An empirical LLM inference research substrate for isolating the overheads and interactions of serving optimizations behind modular execution protocols. Earlier evaluation results are retracted (see below) and have not yet been regenerated.
 
-**Topics/Tags for GitHub:** `llm-inference`, `systems-research`, `pytorch`, `kv-cache`, `continuous-batching`, `paged-attention`, `tensor-parallelism`, `quantization`, `speculative-decoding`, `fastapi`, `cuda`.
+**Topics/Tags for GitHub:** `llm-inference`, `systems-research`, `pytorch`, `kv-cache`, `continuous-batching`, `paged-kv-cache`, `tensor-parallelism`, `quantization`, `speculative-decoding`, `fastapi`, `cuda`.
 
-> **Note on Research Framework Positioning**: MicroGen is explicitly designed as an experimental systems research substrate for isolating optimization overheads and measuring non-monotonic interaction dynamics under controlled conditions, rather than competing directly with production C++/CUDA serving engines (e.g., vLLM, TensorRT-LLM, SGLang). Beyond the empirical benchmarking substrate described in the paper, MicroGen includes a working OpenAI-compatible HTTP serving layer (`microgen/api/` with FastAPI, SSE streaming, and 149 passing unit/integration tests). The paper's $N=30$ throughput/latency figures reflect direct in-process engine-level measurement (isolating model, memory, and kernel dynamics).
-
----
-
-## 🌟 Key Empirical Discoveries & System Principles
-
-- **🚀 Non-Monotonic Optimization Composition**: Combining individually useful optimizations (+INT8, +Paged KV, +Prefix Cache) yields a statistically significant throughput regression to **$0.96\times$ baseline** ($493.6 \pm 8.6\text{ tok/s}$, $p_{\text{adj}} < 0.001$), while continuous batching scheduler overhead drops throughput to **$0.76\times$ baseline** ($391.8 \pm 6.2\text{ tok/s}$, $p_{\text{adj}} < 0.001$) due to cumulative Python event loop and pointer indirection overheads ($\eta_{\text{overhead}} = 24.8\%$).
-- **🧠 Physical Block Paged KV Allocation**: Dynamically assigns $B_{\text{block}}=16$ token physical blocks, eliminating external contiguous-allocation memory fragmentation ($F_{\text{ext}} = 1 - \frac{\text{max contiguous block}}{\text{total free VRAM}} = 0.0\%$) under dynamic memory pressure regimes.
-- **⚡ Hash-Based Prefix Cache Reuse**: Implements exact longest-common-prefix (LCP) key lookup as an experimental baseline approximation of shared-prefix caching, delivering up to a **$3.91\times$ prefill TTFT speedup** ($6.6 \pm 0.3\text{ ms}$ vs $25.8 \pm 1.2\text{ ms}$, $p_{\text{adj}} < 0.001$) under 100% prompt overlap at $L_{\text{prompt}}=1024$ tokens, crossing into positive speedup once prompt overlap exceeds 25%.
-- **🔮 Speculative Decoding Acceptance Boundaries**: Characterizes acceptance rate break-even threshold $\alpha_{\text{threshold}} = \frac{T_{\text{draft\_step}}}{T_{\text{target\_step}}}$. On small target models (`tiny-gpt2`), draft step overhead ($4.4\text{ ms}$) exceeds verification savings, resulting in a throughput regression (**$0.45\times$ baseline**, $p_{\text{adj}} < 0.001$).
-- **🌐 Multi-GPU Tensor Parallelism**: Shards linear projections across dual NVIDIA T4 GPUs ($TP=2$), accelerating memory-bound decoding for GPT-2 ($124\text{M}$) from $8.2\text{ tok/s}$ to $14.0\text{ tok/s}$ (**$1.71\times$ speedup**, $p_{\text{adj}} < 0.001$).
-
-### 🎯 Portfolio & Resume Framing (Research $\rightarrow$ Methodology $\rightarrow$ Discovery $\rightarrow$ Result)
-- **LLM Inference Systems Architecture**: Designed and built **MicroGen**, a modular PyTorch LLM inference research framework isolating memory, latency, and throughput trade-offs across CPU, CUDA, and multi-GPU ($TP=2$) execution protocols.
-- **Non-Monotonic Composition Analysis**: Discovered through an $N=30$ repeated-trial ablation protocol that composing individually positive optimizations (+INT8, +Paged KV, +Prefix Cache) yields non-monotonic throughput degradation (**$0.96\times$ baseline**, $p_{\text{adj}} < 0.001$).
-- **Prefix Reuse & TTFT Acceleration**: Implemented an experimental hash-based longest-common-prefix (LCP) KV cache manager achieving a **$3.91\times$ prefill TTFT speedup** ($6.6\text{ ms}$ vs $25.8\text{ ms}$, $p_{\text{adj}} < 0.001$) under 100% prompt overlap.
-- **Continuous Batching Overhead Profiling**: Built a micro-profiling harness isolating Python event loop overhead ($\eta_{\text{overhead}} = 24.8\%$), causally explaining continuous batching throughput regressions (**$0.76\times$ baseline**, $p_{\text{adj}} < 0.001$) in research substrates.
-- **Memory Modeling & Multi-GPU Acceleration**: Formalized external VRAM allocation fragmentation ($F_{\text{ext}} = 1 - \frac{\text{max contiguous block}}{\text{total free VRAM}}$) and sharded linear projections across dual NVIDIA T4 GPUs ($TP=2$), delivering a **$1.71\times$ throughput speedup** ($14.0\text{ tok/s}$ vs $8.2\text{ tok/s}$, $p_{\text{adj}} < 0.001$).
+> **Positioning**: MicroGen is an experimental systems-research substrate built on top of HuggingFace Transformers. The model's own modules compute attention and the MLPs; MicroGen owns the KV cache, batching, scheduling, weight rewriting (quantization, tensor-parallel sharding) and serving. It is not a replacement for production engines (vLLM, TensorRT-LLM, SGLang): its only custom kernel is a Triton paged-attention kernel for batched decode, and its tensor parallelism runs in a single process.
 
 ---
+
+## ⚠️ Status of Previously Published Results (retracted)
+
+The v1.2.2 headline numbers below came from code paths that did not measure the optimizations they were named after. **They are retracted**; please do not cite or compare against them. The bugs are fixed in the current code, and the experiment scripts now exercise the real implementations. The numbers have **not** been re-measured yet: GPU results must be regenerated by re-running the scripts (`scripts/kaggle_benchmark_runner.py`, `experiments/*.py`).
+
+| Retracted claim | Why it is invalid |
+|---|---|
+| Prefix cache: **3.91× TTFT** speedup at 100% overlap | On a full-prefix hit, the experiment re-fed the last prompt token into a cache that already held it, so the model saw a corrupted sequence. In `combined_interactions.py`, a hit ran a 1-token forward pass **with no cache at all**. In the Kaggle runner, the full prompt was re-prefilled into a cache that already held it, and that cache grew across trials. On partial-overlap hits, the cached KV was cloned *before* the TTFT timer started, so the partial-overlap TTFTs and the "positive above 25% overlap" claim are biased too. |
+| Paged KV: **0% external fragmentation** | `PagedKVCacheAllocator` only counted block IDs; no KV tensor was ever stored in a block. The 0% is a property of the counter. The memory-pressure experiment is an allocation-policy simulation, not a memory measurement. |
+| Tensor parallelism: **1.71× on 2×T4** for GPT-2 | GPT-2 uses `Conv1D` layers, and the TP backend only recognised `nn.Linear`, so **zero layers were sharded**. Shards were also never placed on the second GPU. Whatever changed between those runs, it was not tensor parallelism. |
+| INT8 composition: **0.96× baseline** | On GPT-2, INT8 quantized only the tied `lm_head` (adding an int8 copy while the fp32 tensor stayed resident). The paged and prefix arms were broken as described above. |
+| Continuous batching: **0.76× baseline**, **η = 24.8%** overhead | The scheduler ran one model call per request per step; requests were never batched. The "static batching" baseline was sequential execution. |
+| Speculative decoding: **0.45× baseline** | Verification ran one target forward pass per draft token instead of one pass for all K tokens, so it could never beat the baseline. The draft model never received its updated logits after the prefill, rejection sampling used a greedy draft with sampled-distribution probabilities, TTFT was estimated as latency ÷ steps, and throughput was compared against a decode-only baseline. |
+| `fp8` quantization | Accepted, but it silently ran INT8. |
+
+## ✅ What the implementation does
+
+- **Batched execution**: `ContinuousBatchingScheduler` runs one batched prefill forward pass over newly admitted requests and one batched decode pass over all running requests per step. Each request keeps its own KV cache; `runtime/batched_cache.py` left-pads K/V and builds per-row attention masks and position IDs, so batched logits match per-request execution (tested to 1e-5 on GPT-2 and Llama/GQA).
+- **Paged KV cache**: `PagedKVPool` reserves per-layer K/V tensors of `num_blocks × block_size × heads × head_dim`. `PagedKVCache` writes each sequence's tokens into its blocks. Paging gives fixed-size allocation from one pool, with blocks returned as soon as a request ends. By default attention gathers the blocks back into contiguous K/V on every step.
+- **Paged attention (opt-in)**: `backend.enable_paged_attention("auto" | "triton" | "torch")`, or `microgen serve --paged-attention auto`, makes batched decode read K/V from the pool in place. Each layer does one indexed write of the new tokens, then a Triton kernel walks each row's block table with an online softmax (GQA supported). Nothing is gathered or padded. Prefill and speculative verification keep the gather path. The `torch` kernel is the reference implementation used to test the Triton kernel and the CPU option. Kernel correctness is tested on CPU through Triton's interpreter. GPU speed has not been measured yet: `scripts/bench_paged_attention.py` measures it. The scheduler reserves a request's worst case (`prompt + max_new_tokens`) at admission and queues requests when the pool is full.
+- **Block-level prefix sharing (opt-in)**: `PagedKVCacheManager(pool, enable_prefix_caching=True)`, or `microgen serve --kv-blocks N --prefix-caching`. Full KV blocks are published under a chained SHA-256 digest of the whole prefix they end. A new request starts with the longest run of matching blocks, taking a reference to each, and prefills only the rest. This covers shared system prompts with different user turns, repeats, and multi-turn chat (generated tokens are published when a request completes). Only full blocks are shared, and a sequence writes only past them, so shared blocks are immutable and need no copy-on-write. Unreferenced cached blocks count as free and are evicted least-recently-freed first, so the cache lives inside the pool budget.
+- **Chunked prefill (opt-in)**: `ContinuousBatchingScheduler(..., max_prefill_tokens=N)`, or `serve --max-prefill-tokens N`, computes at most N prompt tokens per step across admitted requests. A long prompt is spread over several steps while running requests keep decoding every step.
+- **On-demand KV with preemption (opt-in)**: `kv_reservation="on_demand"`, or `serve --kv-reservation on_demand`, reserves only the prompt plus one token at admission and grows each request during decode. When the pool is full, the most recently admitted request is preempted: its KV is freed (and published for prefix reuse), it goes back to the front of the queue, and on readmission it recomputes `prompt + generated` and continues with identical output. The default `worst_case` reserves `prompt + max_new_tokens` up front and never preempts.
+- **Prefix reuse (snapshots)**: `PrefixKVCache` indexes KV snapshots by token hash. The scheduler copies the longest cached prefix into a request's cache and prefills only the rest. The scheduler stores each request's *full prompt*, so reuse happens on repeated prompts and on prompt extensions (e.g. multi-turn chat), not on a shared system prompt followed by different user turns. The experiments explicitly cache the shared prefix, so their numbers do not describe the server. Snapshots are held outside the paged-pool budget.
+- **Weight-only INT8/FP8**: per-output-channel 8-bit storage for every untied `nn.Linear` / GPT-2 `Conv1D`. Weights are dequantized on every forward pass before a regular matmul, so stored weight memory goes down but nothing gets faster.
+- **Tensor parallelism (in-process)**: Megatron-style column/row sharding with shards placed on the rank devices, driven from one process. This is a correctness and memory-distribution model, not a speedup: there is no `torch.distributed` and no NCCL.
+- **Speculative decoding**: the target scores K draft tokens in one forward pass, followed by standard rejection sampling. With `temperature=0` the output equals the target's greedy output exactly.
 
 ## 🏗️ Architecture Overview
 
 ```mermaid
 flowchart TD
     Client[Client / HTTP Request / CLI] --> API[FastAPI OpenAI Router / CLI Entry]
-    API --> RateLimiter[Token Bucket Rate Limiter]
-    RateLimiter --> Scheduler[Continuous Batching Scheduler]
+    API --> Scheduler[Continuous Batching Scheduler]
     
     subgraph Engine Core
         Scheduler --> RequestQueue[Priority Request Queue]
         Scheduler --> PrefixCache[Prefix KV Cache Manager]
-        Scheduler --> KVCache[Paged & INT8 Quantized KV Cache]
+        Scheduler --> KVCache[KV Cache Store: contiguous or paged]
         Scheduler --> Backend[Inference Backend Interface]
     end
 
     subgraph Hardware Backends
         Backend --> PyTorchBackend[PyTorch Standard Backend]
         Backend --> QuantizedBackend[Quantized INT8 Backend]
-        Backend --> TPBackend[Tensor-Parallel Multi-GPU Backend]
+        Backend --> TPBackend[In-Process Tensor-Parallel Backend]
     end
 
     subgraph Devices & Hardware
         PyTorchBackend --> CPUDevice[CPU Hardware Device]
         PyTorchBackend --> CUDADevice[NVIDIA CUDA GPU Device]
-        TPBackend --> MultiGPU[Multi-Rank CUDA GPUs]
+        TPBackend --> MultiGPU[Shards on rank devices]
     end
 ```
 
@@ -95,15 +103,11 @@ pip install -e .
 ```python
 import microgen
 
-# Initialize engine with PyTorch FP32 backend
-engine = microgen.LLMEngine.from_pretrained(
-    "sshleifer/tiny-gpt2",
-    backend_type="pytorch",
-    device="cuda"
-)
+# Full-precision PyTorch backend
+engine = microgen.LLMEngine.from_pretrained("sshleifer/tiny-gpt2", device="cuda")
 
-# Generate completion text
-output = engine.generate("MicroGen is a fast LLM inference engine", max_tokens=32)
+# Generate completion text (temperature=0 is greedy)
+output = engine.generate("MicroGen is a fast LLM inference engine", max_new_tokens=32)
 print("Output:", output)
 ```
 
@@ -111,29 +115,21 @@ print("Output:", output)
 ```python
 import microgen
 
-# Load quantized backend (INT8 weights + dynamic INT8 KV cache)
-engine = microgen.LLMEngine.from_pretrained(
-    "sshleifer/tiny-gpt2",
-    backend_type="quantized",
-    device="cuda"
-)
+# Weight-only per-channel INT8 (or quantize="fp8"); dequantized on the fly, not faster
+engine = microgen.LLMEngine.from_pretrained("gpt2", quantize="int8", device="cuda")
 
-output = engine.generate("Quantized inference reduces VRAM footprint", max_tokens=32)
+output = engine.generate("Quantized weights reduce stored weight memory", max_new_tokens=32)
 print("Quantized Output:", output)
 ```
 
-### 3. Multi-GPU Tensor Parallel Execution ($TP=2$)
+### 3. In-Process Tensor Parallel Sharding ($TP=2$)
 ```python
 import microgen
 
-# Partition linear layers across 2 GPU ranks
-tp_engine = microgen.LLMEngine.from_pretrained(
-    "gpt2",
-    backend_type="tensor_parallel",
-    tp_world_size=2
-)
+# Shard projections across 2 ranks (one per visible GPU); single process, no NCCL
+tp_engine = microgen.LLMEngine.from_pretrained("gpt2", tensor_parallel_size=2, device="cuda")
 
-output = tp_engine.generate("Distributed tensor parallelism scales decoding", max_tokens=32)
+output = tp_engine.generate("Tensor-parallel sharding preserves outputs", max_new_tokens=32)
 print("TP Output:", output)
 ```
 
@@ -186,8 +182,21 @@ calibrated = scaler.transform(result)        # ECE: 39.8% → 28.4%
 ### 5. OpenAI-Compatible HTTP Serving & SSE Streaming
 Start the HTTP API server:
 ```bash
-microgen serve --host 0.0.0.0 --port 8000 --model sshleifer/tiny-gpt2
+microgen serve --port 8000 --model sshleifer/tiny-gpt2 --kv-blocks 512 --prefix-cache-size 32
 ```
+
+Serving features are opt-in, one flag each, so each can be measured in isolation:
+
+```bash
+# --paged-attention auto       decode reads K/V from the pool in place (Triton on CUDA)
+# --prefix-caching             share full KV blocks across requests
+# --max-prefill-tokens 512     chunked prefill
+# --kv-reservation on_demand   grow KV during decode, preempt when the pool is full
+microgen serve --model gpt2 --device cuda --kv-blocks 4096 --kv-block-size 16 \
+  --paged-attention auto --prefix-caching --max-prefill-tokens 512 --kv-reservation on_demand
+```
+
+The server binds to `127.0.0.1` by default and has **no authentication**. Expose it with `--host 0.0.0.0` only behind an authenticating proxy. Models that need custom code require `--trust-remote-code`, which executes Python from the model repository.
 
 Test completion with `curl`:
 ```bash
@@ -232,14 +241,14 @@ microgen generate --prompt "Artificial Intelligence is" --max-tokens 32
 microgen benchmark --model sshleifer/tiny-gpt2
 
 # 5. Profile Execution Bottlenecks
-microgen profile --prompt "Benchmark continuous batching" --backend quantized
+microgen profile --prompt "Benchmark continuous batching"
 ```
 
 ---
 
 ## 📊 Benchmarking & Reproducibility Package
 
-MicroGen includes an automated statistical benchmarking suite ($N=30$ repeated trials):
+MicroGen includes a statistical benchmarking harness (repeated trials, $N=30$ by default). The figures it produced before the fixes are retracted:
 
 ```bash
 # Run End-to-End Latency & Throughput Benchmark
@@ -252,18 +261,49 @@ python scripts/export_paper_tables.py
 python scripts/generate_paper_figures.py
 ```
 
+### Re-benchmarking the serving features (run on a GPU, e.g. Kaggle T4)
+
+Two scripts measure the features added after the retraction. **No results from them are published yet.**
+
+`python scripts/<name>.py` puts `scripts/`, not the repository root, on `sys.path`. Any installed `microgen-llm` would then be imported instead of the working tree. The benchmark scripts (`bench_*.py`, `kaggle_benchmark_runner.py`) guard against this: they import the checkout they live in and refuse to run otherwise. They also store the git commit and a dirty flag in their JSON, so commit before benchmarking. For any other script, use `pip install -e .` or `PYTHONPATH=.`.
+
+On the GPU machine, in this order:
+
+```bash
+# 1. The compiled Triton kernel is only exercised on a GPU (on CPU, tests use Triton's interpreter)
+python -m pytest tests/runtime/test_paged_attention.py tests/runtime/test_prefix_block_sharing.py
+
+# 2. and 3. Benchmarks
+# Decode-step latency: gathered paged KV vs. the PyTorch and Triton paged-attention kernels
+python scripts/bench_paged_attention.py --model gpt2 --device cuda --dtype float16 \
+    --batch-sizes 1 8 32 --context-lengths 128 512 1000 --output paged_attention.json
+
+# Scheduler under Poisson arrivals: each feature on the workload that exercises it,
+# plus HuggingFace generate() as the reference (TTFT, ITL p50/p99, throughput, prefix reuse, preemptions).
+# Each config gets an untimed warmup run, then --trials runs with different arrival seeds (medians reported).
+python scripts/bench_serving.py --suite ablation --model gpt2 --device cuda --dtype float16 \
+    --trials 3 --output serving_ablation.json
+```
+
+| Feature | Ablation config(s) | Workload | Metric to look at |
+|---|---|---|---|
+| Paged attention kernel | `paged-gather` vs `paged-attention` | uniform | ITL, tok/s |
+| Block prefix sharing | `baseline` vs `prefix-caching` | shared-prefix, multi-turn | TTFT, `prefix_tokens_reused` |
+| Chunked prefill | `baseline` vs `chunked-prefill` | long-prompts | `short_requests.itl_p99_ms` |
+| On-demand KV + preemption | `worst-case` vs `on-demand` | uniform, small pool | tok/s, TTFT, `preemptions` |
+| Everything vs. reference | `all-features`, `hf-generate` | | all |
+
 **Artifacts Produced:**
-- `paper/main.pdf`: Compiled 14-page research manuscript.
-- `arxiv_submission.zip`: Self-contained arXiv submission bundle.
+- `paper/main.pdf`: Compiled research manuscript. **Its evaluation numbers are retracted** (see above) and will be updated once the benchmarks are re-run.
+- `arxiv_submission.zip`: arXiv bundle built from that manuscript. It contains the retracted numbers.
 
 ---
 
 ## 🧪 Testing & Verification
 
-MicroGen is covered by a comprehensive 149-test Pytest suite:
+Run the full test suite from the repository root (so the working tree, not an installed copy, is imported):
 
 ```bash
-# Run full isolated test suite (149 passing tests)
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest
 ```
 
@@ -276,15 +316,15 @@ microgen/
 ├── microgen/
 │   ├── api/             # FastAPI HTTP app & SSE streaming endpoints
 │   ├── backends/        # PyTorch, Quantized INT8, and TensorParallel backends
-│   ├── caching/         # Prefix KV Cache & Token-Bucket Rate Limiter
+│   ├── caching/         # Prefix KV Cache & Token-Bucket Rate Limiter (limiter not wired into the server)
 │   ├── cli/             # Unified Click CLI commands
 │   ├── devices/         # Hardware device abstractions (CPU & CUDA)
 │   ├── profiling/       # Execution Profiler & Diagnostic Engine
-│   ├── runtime/         # KVCacheState, Paged KV Allocator & Sliding Window Eviction
+│   ├── runtime/         # KVCacheState, paged KV pool/cache, batched cache view
 │   ├── sdk/             # High-level LLMEngine wrapper API
 │   └── scheduler/       # Priority RequestQueue, Batching & Continuous Batching Scheduler
 ├── paper/               # LaTeX research manuscript, tables, vector figures, and arXiv zip
-├── tests/               # 149 Unit & Integration Pytest test cases
+├── tests/               # Unit & integration tests
 ├── scripts/             # End-to-End Benchmarking & Table export scripts
 ├── pyproject.toml       # PyPI packaging specification (`microgen-llm`)
 └── README.md            # Primary repository documentation
@@ -416,15 +456,19 @@ The core generation architecture separates the high-level orchestration API (`LL
 
 The fundamental abstraction boundary. All core logic interacts only with the backend's `prefill` and `decode` methods, ensuring hardware agnosticism.
 
-- **`prefill(input_ids, attention_mask, cache)`**
-  Performs the initial un-cached forward pass over a prompt. Returns `(logits, updated_cache)`.
-- **`decode(token_ids, attention_mask, cache)`**
-  Performs a single-token forward pass utilizing the KV cache. Returns `(logits, updated_cache)`.
+- **`prefill(input_ids, attention_mask, cache)`** / **`decode(token_ids, attention_mask, cache)`**
+  Run a forward pass and return `(last-position logits, updated_cache)`.
+
+`BatchedInferenceBackend` extends the protocol with what the scheduler and speculative engine need (all bundled backends implement it):
+- **`forward(input_ids, attention_mask, cache, position_ids)`**
+  Returns `(logits for every position, updated_cache)`.
+- **`sample(logits, temperature, top_k, top_p)`**
+  Greedy when `temperature <= 0`; otherwise samples from the temperature-scaled distribution, optionally truncated by top-k / top-p.
 
 **Available Backend Implementations:**
 1. **`PyTorchBackend`** (`pytorch.py`): Standard HuggingFace `AutoModelForCausalLM` loading and inference (FP32/FP16/BF16).
-2. **`QuantizedPyTorchBackend`** (`quantized.py`): Leverages BitsAndBytes for 8-bit (`int8`) or 4-bit/fp8 inference, drastically reducing VRAM footprints.
-3. **`TensorParallelPyTorchBackend`** (`parallel.py`): Implements Megatron-1D tensor parallelism. Shards linear projections (Attention Q/K/V/O, MLP Gate/Up/Down) across multiple GPUs via `torch.distributed`, accelerating memory-bound decoding.
+2. **`QuantizedPyTorchBackend`** (`quantized.py`): Pure-PyTorch weight-only quantization (`int8` or `fp8` storage, one scale per output channel) of every untied `nn.Linear` / GPT-2 `Conv1D`. Reduces stored weight memory; each forward pass dequantizes before a regular matmul, so it is slower, not faster. Tied weights (e.g. GPT-2's `lm_head`) stay in full precision.
+3. **`TensorParallelPyTorchBackend`** (`parallel.py`): In-process Megatron-1D sharding (column-parallel QKV/up, row-parallel output/down) with shards on the rank devices. Logits match the unsharded model. With no `torch.distributed` or NCCL, it models memory distribution and numerics, not speedup.
 
 #### **The `LLMEngine` SDK (`sdk/engine.py`)**
 
@@ -435,6 +479,7 @@ Factory method that automatically instantiates the correct `InferenceBackend` ba
 - `model_name_or_path`: HuggingFace ID (e.g., "Qwen/Qwen2.5-1.5B-Instruct").
 - `quantize`: Set to `"int8"` or `"fp8"`. Dispatches to `QuantizedPyTorchBackend`.
 - `tensor_parallel_size`: If $>1$, dispatches to `TensorParallelPyTorchBackend` allocating ranks across available GPUs.
+- `trust_remote_code`: Default `False`. Set `True` only for model repositories you trust; it executes their Python code.
 
 **`generate(prompt, max_new_tokens=50, stream=False, temperature=1.0)`**
 Implements classic autoregressive text generation over the backend primitives. If `stream=True`, yields an `Iterator[str]` for SSE event streaming or CLI type-writer effects.
@@ -454,25 +499,28 @@ for token in engine.generate("The capital of France is", stream=True):
 
 ### 3. The `scheduler` & `memory` Modules
 
-These modules power the continuous request batching and high-performance KV cache allocation that allow MicroGen to sustain high throughput.
+These modules implement continuous request batching and KV cache allocation.
 
 #### **Continuous Batching Scheduler (`scheduler/scheduler.py`, `queue.py`)**
 
 The `ContinuousBatchingScheduler` implements iteration-level scheduling. Instead of waiting for an entire batch of requests to finish, it injects new requests at the prefill stage as soon as batch slots become available.
 
 - **`RequestQueue`**: Thread-safe priority queue managing pending inference requests (`Request` objects tracking `ttft_ms`, `tpot_ms`, and `priority`).
-- **`step()`**: The core scheduling loop. 
-  1. Pops up to `max_batch_size` pending requests and executes a batched `prefill`.
-  2. Executes a batched `decode` for all currently active running requests.
-  3. Evicts requests that hit `max_new_tokens` or emit an EOS token.
-- **Micro-Profiling**: The scheduler tracks internal execution overhead natively via `profiling_stats`, isolating Python event loop overheads from CUDA kernel time.
+- **`step()`**: The core scheduling loop.
+  1. Releases cancelled requests.
+  2. Admits pending requests while batch slots and KV capacity allow (requests that can never fit are failed; others wait), reuses a cached prompt prefix if a `PrefixKVCache` is configured, and runs **one** batched prefill forward pass.
+  3. Runs **one** batched decode forward pass for all running requests.
+  4. Completes requests that hit `max_new_tokens` (`finish_reason="length"`) or EOS (`"stop"`).
+- **Failure isolation**: if a forward pass raises, only that batch's requests become `FAILED` (with the error message), and serving continues.
+- **`run_forever()` / `shutdown()`**: event-driven serving loop for a background thread (no polling).
+- **Micro-Profiling**: `profiling_stats` splits host wall-clock time into queue, KV management, Python bookkeeping, and forward+sampling (`backend_cuda_ms`, which is host time around the device work, not kernel time).
 
 ```python
 from microgen.scheduler.scheduler import ContinuousBatchingScheduler
 from microgen.scheduler.queue import Request
 
 scheduler = ContinuousBatchingScheduler(backend=backend, kv_cache_manager=manager, max_batch_size=8)
-scheduler.add_request(Request(request_id="1", prompt="Hello", prompt_ids=[1,2,3]))
+scheduler.add_request(Request(request_id="1", prompt="Hello", prompt_ids=[1, 2, 3], temperature=0.0))
 
 # Run until all requests finish
 completed = scheduler.run_until_complete()
@@ -487,10 +535,12 @@ Memory management is crucial for LLM serving. MicroGen provides two paradigms:
    - **Trie Routing Support**: Implements `expand_batch` and `gather_batch` to support the Batched BFS Trie Frontier, allowing cache branching without redundant prefill passes.
    - **Quantization**: Natively supports per-vector INT8 KV cache quantization (`quantize_kv=True`), effectively halving memory requirements.
 
-2. **`PagedKVCacheAllocator`**: Implements physical block paging (inspired by vLLM's PagedAttention).
-   - Manages a pool of fixed-size `PhysicalBlock` objects (e.g., 16 tokens per block).
-   - `BlockTable` maps logical sequence tokens to physical blocks dynamically.
-   - Eliminates external memory fragmentation ($F_{ext} = 0$) by avoiding contiguous memory allocations for unpredictable sequence lengths.
+2. **Paged KV (`PagedKVPool`, `PagedKVCache`, `PagedKVCacheManager`)**: block-paged KV storage (inspired by vLLM's memory manager).
+   - `PagedKVPool` owns one K and one V tensor per layer, of shape `(num_blocks, block_size, kv_heads, head_dim)`, allocated once. `PagedKVCacheAllocator` hands out its blocks with reference counts (a double free raises).
+   - `PagedKVCache` is a per-sequence HuggingFace `Cache`: it scatters new K/V into the sequence's blocks and gathers them back for attention.
+   - By default attention uses the gathered contiguous K/V and the model's stock kernel. With paged attention enabled, decode steps go through `PagedDecodeBatch` and a block-table kernel (`runtime/paged_attention.py`), registered with HuggingFace's `AttentionInterface` as `microgen_paged`. Calls without paged metadata fall through to SDPA unchanged.
+
+3. **`BatchedCacheView`** (`runtime/batched_cache.py`): lets one forward pass serve many sequences that each own a cache of a different length, by left-padding K/V and supplying per-row attention masks and position IDs.
 
 ### 4. The `api`, `cli`, & `sdk` Modules
 
@@ -518,7 +568,7 @@ microgen benchmark --model sshleifer/tiny-gpt2 --num-requests 100 --max-tokens 3
 
 #### **FastAPI Server (`api/app.py`)**
 
-A production-ready HTTP server exposing OpenAI-compatible endpoints. It deeply integrates with the `ContinuousBatchingScheduler` to manage concurrent incoming requests asynchronously.
+An HTTP server exposing OpenAI-compatible endpoints on top of `ContinuousBatchingScheduler`. Request handlers wait on events signalled by the scheduler thread, rather than polling. A failed generation returns HTTP 500 (or an SSE `error` event); a request that makes no progress within `request_timeout_s` is cancelled and returns 504; a disconnected streaming client cancels its request. There is no authentication or rate limiting on the endpoints.
 
 **Endpoints:**
 - `GET /health` & `GET /v1/models`

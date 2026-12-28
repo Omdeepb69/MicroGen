@@ -1,6 +1,6 @@
 """Key-Value (KV) cache runtime state management and per-request lifecycle manager."""
 
-from typing import Dict, List, Tuple, Optional, Any
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple
 import torch
 
 try:
@@ -125,6 +125,18 @@ class KVCacheState(Cache):
         if layer_idx == 0:
             self._seen_tokens = int(k_out.shape[-2])
         return k_out, v_out
+
+    def get_layer(self, layer_idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return the stored keys and values for one layer, dequantized if stored as INT8."""
+        k = self.key_cache[layer_idx]
+        v = self.value_cache[layer_idx]
+        if k is None or v is None:
+            raise KeyError(f"Layer {layer_idx} has no cached keys/values.")
+        k_scale = self.key_scales[layer_idx]
+        v_scale = self.value_scales[layer_idx]
+        if self.quantize_kv and k_scale is not None and v_scale is not None:
+            return _dequantize_tensor(k, k_scale, k_scale.dtype), _dequantize_tensor(v, v_scale, v_scale.dtype)
+        return k, v
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         """Return the cached sequence length for the given layer index."""
@@ -254,6 +266,36 @@ class KVCacheState(Cache):
         return new_cache
 
 
+class KVCacheStore(Protocol):
+    """Per-request KV cache lifecycle used by the scheduler (contiguous or paged)."""
+
+    def can_allocate(self, max_seq_len: int, prompt_ids: Optional[Sequence[int]] = None) -> bool: ...
+
+    def fits_at_all(self, max_seq_len: int) -> bool: ...
+
+    def allocate(self, request_id: str, max_seq_len: int = 2048, prompt_ids: Optional[Sequence[int]] = None) -> Any: ...
+
+    def cached_prefix_length(self, request_id: str) -> int:
+        """Prompt tokens whose K/V the store already holds for this request (prefill skips them)."""
+        ...
+
+    def publish_prefix(self, request_id: str, token_ids: Sequence[int]) -> None:
+        """Offer the request's computed K/V for `token_ids` for reuse by later requests."""
+        ...
+
+    def ensure_capacity(self, request_id: str, num_tokens: int) -> bool:
+        """Make room for the request to hold `num_tokens` tokens; False (and no change) if it cannot."""
+        ...
+
+    def get(self, request_id: str) -> Optional[Any]: ...
+
+    def free(self, request_id: str) -> bool: ...
+
+    def active_requests_count(self) -> int: ...
+
+    def get_total_memory_usage_bytes(self) -> int: ...
+
+
 class KVCacheManager:
     """Manages allocation, retrieval, and deallocation of per-request KV cache states."""
 
@@ -261,8 +303,35 @@ class KVCacheManager:
         self._caches: Dict[str, KVCacheState] = {}
         self.max_total_memory_bytes = max_total_memory_bytes
 
-    def allocate(self, request_id: str, max_seq_len: int = 2048) -> KVCacheState:
-        """Allocate a new KV cache state for a request ID."""
+    def can_allocate(self, max_seq_len: int, prompt_ids: Optional[Sequence[int]] = None) -> bool:
+        """Admit while current usage is below `max_total_memory_bytes` (always, when unset).
+
+        Contiguous caches grow on demand, so the budget is a soft admission limit, not a
+        hard cap on memory.
+        """
+        if self.max_total_memory_bytes is None:
+            return True
+        return self.get_total_memory_usage_bytes() < self.max_total_memory_bytes
+
+    def fits_at_all(self, max_seq_len: int) -> bool:
+        """Contiguous caches impose no per-request size limit."""
+        return True
+
+    def cached_prefix_length(self, request_id: str) -> int:
+        """Contiguous caches never start with shared K/V (see `PrefixKVCache` for snapshot reuse)."""
+        return 0
+
+    def publish_prefix(self, request_id: str, token_ids: Sequence[int]) -> None:
+        """Contiguous caches are not shared between requests; nothing to publish."""
+
+    def ensure_capacity(self, request_id: str, num_tokens: int) -> bool:
+        """Contiguous caches grow on demand; there is no pool to run out of."""
+        return True
+
+    def allocate(
+        self, request_id: str, max_seq_len: int = 2048, prompt_ids: Optional[Sequence[int]] = None
+    ) -> KVCacheState:
+        """Allocate a new KV cache state for a request ID (`prompt_ids` is unused)."""
         if request_id in self._caches:
             return self._caches[request_id]
 

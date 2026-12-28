@@ -14,7 +14,8 @@ from benchmarks.workloads import WorkloadGenerator, WorkloadSuite
 from microgen.backends.pytorch import PyTorchBackend
 from microgen.devices.cpu import CPUDevice
 from microgen.devices.cuda import CUDADevice
-from microgen.runtime.kv_cache import KVCacheManager
+from microgen.runtime.batched_cache import batched_forward
+from microgen.runtime.kv_cache import KVCacheManager, KVCacheState
 from microgen.scheduler.queue import Request
 from microgen.scheduler.scheduler import ContinuousBatchingScheduler
 
@@ -25,52 +26,57 @@ def create_static_batching_execution_fn(
     batch_size: int = 4,
     device_str: str = "cpu",
 ) -> Any:
-    """Execution function measuring static batching (chunked sequential processing) baseline."""
+    """Execution function measuring static batching.
+
+    Requests are taken in chunks of `batch_size`. Each chunk is prefilled in one batched
+    forward pass and then decoded in lockstep until its longest request finishes. Rows
+    that finish early keep occupying their slot; that waste is what continuous batching
+    removes. All requests arrive at t0, so TTFT includes waiting for earlier chunks,
+    matching how the continuous scheduler's TTFT is measured.
+    """
     device_obj = CUDADevice(0) if ("cuda" in device_str and torch.cuda.is_available()) else CPUDevice()
     backend = PyTorchBackend(device=device_obj)
     backend.load_model(model_name)
 
     def execution_fn() -> Dict[str, Any]:
-        total_ttft_ms = 0.0
-        total_tpot_ms = 0.0
+        ttfts: List[float] = []
+        tpots: List[float] = []
         total_generated_tokens = 0
+        device_obj.synchronize()
         t0_start = time.perf_counter()
 
         requests = workload.requests
         for i in range(0, len(requests), batch_size):
             chunk = requests[i : i + batch_size]
-            for req in chunk:
-                prompt_tensor = torch.tensor([req.prompt_ids], dtype=torch.long, device=device_obj.torch_device)
+            caches = [KVCacheState() for _ in chunk]
+            logits = batched_forward(backend, caches, [req.prompt_ids for req in chunk])
+            tokens = torch.argmax(logits, dim=-1).tolist()
+            device_obj.synchronize()
+            t_first = time.perf_counter()
 
-                t0_prefill = time.perf_counter()
-                logits, kv_cache = backend.prefill(prompt_tensor)
+            produced = [1] * len(chunk)
+            finish = [t_first if req.max_new_tokens == 1 else None for req in chunk]
+            for _ in range(max(req.max_new_tokens for req in chunk) - 1):
+                logits = batched_forward(backend, caches, [[t] for t in tokens])
+                tokens = torch.argmax(logits, dim=-1).tolist()
                 device_obj.synchronize()
-                t1_prefill = time.perf_counter()
-                total_ttft_ms += (t1_prefill - t0_prefill) * 1000.0
+                now = time.perf_counter()
+                for row, req in enumerate(chunk):
+                    if produced[row] < req.max_new_tokens:
+                        produced[row] += 1
+                        if produced[row] == req.max_new_tokens:
+                            finish[row] = now
 
-                curr_token = torch.argmax(logits, dim=-1, keepdim=True)
-                decode_times_ms = []
-
-                for step in range(req.max_new_tokens - 1):
-                    t0_dec = time.perf_counter()
-                    logits, kv_cache = backend.decode(curr_token, cache=kv_cache)
-                    device_obj.synchronize()
-                    t1_dec = time.perf_counter()
-
-                    decode_times_ms.append((t1_dec - t0_dec) * 1000.0)
-                    curr_token = torch.argmax(logits, dim=-1, keepdim=True)
-
+            for row, req in enumerate(chunk):
+                ttfts.append((t_first - t0_start) * 1000.0)
+                done = finish[row] if finish[row] is not None else t_first
+                tpots.append((done - t_first) * 1000.0 / max(1, req.max_new_tokens - 1))
                 total_generated_tokens += req.max_new_tokens
-                if decode_times_ms:
-                    total_tpot_ms += sum(decode_times_ms) / len(decode_times_ms)
 
-        t1_end = time.perf_counter()
-        num_reqs = len(workload.requests)
-        tot_latency_ms = (t1_end - t0_start) * 1000.0
-
+        tot_latency_ms = (time.perf_counter() - t0_start) * 1000.0
         return {
-            "ttft_ms": total_ttft_ms / num_reqs,
-            "tpot_ms": total_tpot_ms / num_reqs if num_reqs > 0 else 0.0,
+            "ttft_ms": sum(ttfts) / len(ttfts),
+            "tpot_ms": sum(tpots) / len(tpots),
             "generated_tokens": total_generated_tokens,
             "total_latency_ms": tot_latency_ms,
         }
@@ -97,6 +103,7 @@ def create_continuous_batching_execution_fn(
             max_batch_size=max_batch_size,
         )
 
+        device_obj.synchronize()
         t0_start = time.perf_counter()
         for idx, req in enumerate(workload.requests):
             sched_req = Request(
@@ -104,6 +111,7 @@ def create_continuous_batching_execution_fn(
                 prompt=req.prompt_text,
                 prompt_ids=req.prompt_ids,
                 max_new_tokens=req.max_new_tokens,
+                temperature=0.0,
                 arrival_time=t0_start,
             )
             scheduler.add_request(sched_req)

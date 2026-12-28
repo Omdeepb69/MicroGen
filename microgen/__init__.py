@@ -1,8 +1,8 @@
 """microgen: Lightweight, modular, hardware-aware LLM inference engine."""
 
-__version__ = "1.0.2"
+__version__ = "1.2.2"
 
-# Apply transformers compatibility patch at package initialization time
+# Import the backend package eagerly so `microgen.backends` is available on `import microgen`.
 import microgen.backends.pytorch  # noqa: F401
 
 # Top-level SDK Engine shortcut

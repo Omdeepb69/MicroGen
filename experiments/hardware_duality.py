@@ -14,7 +14,9 @@ from benchmarks.workloads import WorkloadGenerator, WorkloadSuite
 from microgen.backends.pytorch import PyTorchBackend
 from microgen.backends.quantized import QuantizedPyTorchBackend
 from microgen.devices import get_device
-from microgen.runtime.paged_kv import PagedKVCacheAllocator
+from microgen.runtime.kv_cache import KVCacheState
+from microgen.runtime.paged_kv import PagedKVCache, PagedKVPool
+from experiments.request_runner import run_greedy_request
 
 
 def get_device_hardware_metadata(target_device: str) -> Dict[str, Any]:
@@ -73,48 +75,25 @@ def evaluate_hardware_device_execution(
             backend = PyTorchBackend(device=device_obj)
         backend.load_model(model_name)
 
-    paged_allocator = PagedKVCacheAllocator(num_blocks=128, block_size=16) if use_paged else None
+    block_size = 16
+    max_tokens = max(req.prompt_len + req.max_new_tokens for req in workload.requests)
+    paged_pool = PagedKVPool(num_blocks=max_tokens // block_size + 1, block_size=block_size) if use_paged else None
 
     total_ttft_ms = 0.0
     total_tpot_ms = 0.0
     total_tokens = 0
     t0_start = time.perf_counter()
 
-    for idx, req in enumerate(workload.requests):
-        prompt_tensor = torch.tensor([req.prompt_ids], dtype=torch.long, device=device_obj.torch_device)
-
-        t0_prefill = time.perf_counter()
-        if use_paged and paged_allocator is not None:
-            block_table = paged_allocator.allocate_sequence(req.request_id, req.prompt_len)
-            logits, kv_cache = backend.prefill(prompt_tensor)
-        else:
-            logits, kv_cache = backend.prefill(prompt_tensor)
-
-        device_obj.synchronize()
-        t1_prefill = time.perf_counter()
-        total_ttft_ms += (t1_prefill - t0_prefill) * 1000.0
-
-        curr_token = torch.argmax(logits, dim=-1, keepdim=True)
-        decode_times_ms = []
-
-        for step in range(req.max_new_tokens - 1):
-            t0_dec = time.perf_counter()
-            if use_paged and paged_allocator is not None and 'block_table' in locals():
-                paged_allocator.append_token(block_table)
-
-            logits, kv_cache = backend.decode(curr_token, cache=kv_cache)
-            device_obj.synchronize()
-            t1_dec = time.perf_counter()
-
-            decode_times_ms.append((t1_dec - t0_dec) * 1000.0)
-            curr_token = torch.argmax(logits, dim=-1, keepdim=True)
-
+    for req in workload.requests:
+        cache = PagedKVCache(paged_pool, req.request_id) if paged_pool is not None else KVCacheState()
+        try:
+            timing = run_greedy_request(backend, device_obj, req.prompt_ids, req.max_new_tokens, cache)
+        finally:
+            if isinstance(cache, PagedKVCache):
+                cache.release()
+        total_ttft_ms += timing.ttft_ms
+        total_tpot_ms += timing.mean_tpot_ms
         total_tokens += req.max_new_tokens
-        if decode_times_ms:
-            total_tpot_ms += sum(decode_times_ms) / len(decode_times_ms)
-
-        if use_paged and paged_allocator is not None and 'block_table' in locals():
-            paged_allocator.free_sequence(block_table)
 
     t1_end = time.perf_counter()
     num_reqs = len(workload.requests)

@@ -44,8 +44,8 @@ def pre_download_models() -> None:
     from transformers import AutoTokenizer, AutoModelForCausalLM
     for m in models:
         try:
-            AutoTokenizer.from_pretrained(m, trust_remote_code=True)
-            AutoModelForCausalLM.from_pretrained(m, trust_remote_code=True)
+            AutoTokenizer.from_pretrained(m)
+            AutoModelForCausalLM.from_pretrained(m)
             print(f"  - Downloaded and cached: {m}")
         except Exception as e:
             print(f"  - Warning pre-downloading {m}: {e}")

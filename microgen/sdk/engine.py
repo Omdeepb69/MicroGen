@@ -1,6 +1,6 @@
 """High-level fluent LLMEngine SDK wrapper with automated backend dispatch and validation."""
 
-from typing import Dict, Any, Tuple, Optional, Union, Iterator, List
+from typing import Dict, Any, Optional, Union, Iterator, List
 import torch
 from transformers import AutoTokenizer, PreTrainedTokenizer
 
@@ -60,7 +60,7 @@ class LLMEngine:
         quantize: Optional[str] = None,
         tensor_parallel_size: int = 1,
         device: Optional[Union[str, Device]] = None,
-        trust_remote_code: bool = True,
+        trust_remote_code: bool = False,
     ) -> "LLMEngine":
         """Factory method to load an LLM with automatic backend dispatch and validation.
 
@@ -69,7 +69,8 @@ class LLMEngine:
             quantize: Quantization mode ('int8' or 'fp8'). None for full precision.
             tensor_parallel_size: Number of GPU ranks for Megatron 1D tensor parallelism.
             device: Target hardware device string ('cpu', 'cuda', 'cuda:0') or Device object.
-            trust_remote_code: Whether to allow remote custom code execution.
+            trust_remote_code: Execute Python code shipped in the model repository (model and
+                tokenizer). Off by default: only enable it for repositories you trust.
 
         Returns:
             Initialized LLMEngine instance ready for generation.
@@ -119,7 +120,7 @@ class LLMEngine:
             backend = PyTorchBackend(device=target_device)
 
         # Load weights and tokenizer
-        backend.load_model(model_name_or_path)
+        backend.load_model(model_name_or_path, trust_remote_code=trust_remote_code)
         tokenizer = AutoTokenizer.from_pretrained(
             model_name_or_path,
             trust_remote_code=trust_remote_code,
@@ -161,12 +162,30 @@ class LLMEngine:
             temperature=temperature,
         )
 
-    def _extract_last_logits(self, logits: torch.Tensor, temperature: float) -> torch.Tensor:
-        if logits.ndim == 3:
-            step_logits = logits[0, -1, :]
-        else:
-            step_logits = logits[0, :]
-        return step_logits / max(temperature, 1e-5)
+    def generate_ids(self, prompt: str, max_new_tokens: int = 50, temperature: float = 1.0) -> List[int]:
+        """Generate and return the new token IDs for `prompt` (stops after EOS or max_new_tokens)."""
+        input_ids = self._tokenizer(prompt, return_tensors="pt").input_ids.to(self.device.torch_device)
+        return list(self._generate_tokens(input_ids, max_new_tokens, temperature))
+
+    def _sample(self, logits: torch.Tensor, temperature: float) -> int:
+        step_logits = logits[:, -1, :] if logits.ndim == 3 else logits
+        return int(self._backend.sample(step_logits, temperature=temperature).item())
+
+    def _generate_tokens(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int,
+        temperature: float,
+    ) -> Iterator[int]:
+        cache = KVCacheState()
+        logits, cache = self._backend.prefill(input_ids, cache=cache)
+        for step in range(max_new_tokens):
+            next_token_id = self._sample(logits, temperature)
+            yield next_token_id
+            if next_token_id == self._tokenizer.eos_token_id or step == max_new_tokens - 1:
+                return
+            step_tensor = torch.tensor([[next_token_id]], device=self.device.torch_device)
+            logits, cache = self._backend.decode(step_tensor, cache=cache)
 
     def _generate_full(
         self,
@@ -174,24 +193,7 @@ class LLMEngine:
         max_new_tokens: int,
         temperature: float,
     ) -> str:
-        cache = KVCacheState()
-        logits, cache = self._backend.prefill(input_ids, cache=cache)
-
-        generated_tokens: List[int] = []
-        cur_logits = logits
-
-        for _ in range(max_new_tokens):
-            scaled_logits = self._extract_last_logits(cur_logits, temperature)
-            probs = torch.softmax(scaled_logits, dim=-1)
-            next_token_id = int(torch.multinomial(probs, num_samples=1).item())
-
-            generated_tokens.append(next_token_id)
-            if next_token_id == self._tokenizer.eos_token_id:
-                break
-
-            step_tensor = torch.tensor([[next_token_id]], device=self.device.torch_device)
-            cur_logits, cache = self._backend.decode(step_tensor, cache=cache)
-
+        generated_tokens = list(self._generate_tokens(input_ids, max_new_tokens, temperature))
         return self._tokenizer.decode(generated_tokens, skip_special_tokens=True)
 
     def _generate_stream(
@@ -200,24 +202,21 @@ class LLMEngine:
         max_new_tokens: int,
         temperature: float,
     ) -> Iterator[str]:
-        cache = KVCacheState()
-        logits, cache = self._backend.prefill(input_ids, cache=cache)
-
-        cur_logits = logits
-
-        for _ in range(max_new_tokens):
-            scaled_logits = self._extract_last_logits(cur_logits, temperature)
-            probs = torch.softmax(scaled_logits, dim=-1)
-            next_token_id = int(torch.multinomial(probs, num_samples=1).item())
-
-            token_text = self._tokenizer.decode([next_token_id], skip_special_tokens=True)
-            yield token_text
-
-            if next_token_id == self._tokenizer.eos_token_id:
-                break
-
-            step_tensor = torch.tensor([[next_token_id]], device=self.device.torch_device)
-            cur_logits, cache = self._backend.decode(step_tensor, cache=cache)
+        # Decode the whole generation each step and emit the new suffix, so multi-token
+        # characters (e.g. UTF-8 split across BPE tokens) are not yielded half-formed.
+        generated: List[int] = []
+        emitted = ""
+        for token_id in self._generate_tokens(input_ids, max_new_tokens, temperature):
+            generated.append(token_id)
+            text = self._tokenizer.decode(generated, skip_special_tokens=True)
+            if text.endswith("\ufffd"):
+                continue
+            if len(text) > len(emitted):
+                yield text[len(emitted):]
+                emitted = text
+        final_text = self._tokenizer.decode(generated, skip_special_tokens=True)
+        if len(final_text) > len(emitted):
+            yield final_text[len(emitted):]
 
     def get_memory_usage(self) -> Dict[str, Any]:
         """Return active device and backend memory consumption stats."""

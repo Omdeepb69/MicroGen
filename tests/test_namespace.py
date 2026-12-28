@@ -6,7 +6,8 @@ import microgen
 
 def test_top_level_exports():
     assert hasattr(microgen, "__version__")
-    assert microgen.__version__ == "1.0.2"
+    # Exact value is checked against pyproject.toml in tests/test_packaging.py.
+    assert isinstance(microgen.__version__, str) and microgen.__version__
     assert hasattr(microgen, "LLMEngine")
     assert hasattr(microgen, "backends")
     assert hasattr(microgen, "memory")

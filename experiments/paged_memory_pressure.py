@@ -1,9 +1,18 @@
 """
-Paged KV vs Contiguous Memory Pressure Sweep Experiment (RQ3).
+Paged vs contiguous KV allocation-policy simulation (RQ3).
 
-Evaluates Paged KV Cache allocation vs Contiguous KV Cache under constrained memory regimes
-(25%, 50%, 75%, 100% block capacity), measuring memory fragmentation ratio, peak concurrent requests
-before OOM, and VRAM/RAM utilization.
+This experiment does not run a model or allocate KV tensors. It replays a workload's
+token counts through two allocation policies and reports how many requests each one
+admits under a capacity budget (25%, 50%, 75%, 100%):
+
+* contiguous: every request reserves `max_seq_len` slots up front, and the budget is a
+  fixed number of concurrent requests;
+* paged: requests draw 16-token blocks from `PagedKVCacheAllocator` as tokens arrive.
+
+`fragmentation_ratio` is the fraction of reserved token slots left unused (for paged,
+the tail of each request's last block). It is a property of the policy and the
+workload, not a measurement of device memory. For measured KV memory, use
+`PagedKVCacheManager` with a model (see experiments/request_runner.py).
 """
 
 import time

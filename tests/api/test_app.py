@@ -106,3 +106,95 @@ def test_completions_non_streaming(api_client):
     assert data["object"] == "text_completion"
     assert len(data["choices"]) == 1
     assert "text" in data["choices"][0]
+
+
+class _StalledScheduler:
+    """Accepts requests but never makes progress."""
+
+    def __init__(self) -> None:
+        self.cancelled = []
+
+    def add_request(self, request) -> None:
+        pass
+
+    def cancel(self, request_id: str) -> bool:
+        self.cancelled.append(request_id)
+        return True
+
+
+class _FailingScheduler(_StalledScheduler):
+    def add_request(self, request) -> None:
+        request.fail("RuntimeError: simulated device error")
+        request.notify()
+
+
+def test_completion_reports_length_finish_reason(api_client):
+    response = api_client.post("/v1/completions", json={"prompt": "Once upon a time", "max_tokens": 3})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["usage"]["completion_tokens"] <= 3
+    assert data["choices"][0]["finish_reason"] in {"length", "stop"}
+    if data["usage"]["completion_tokens"] < 3:
+        assert data["choices"][0]["finish_reason"] == "stop"
+
+
+def test_multiple_prompts_are_rejected(api_client):
+    response = api_client.post("/v1/completions", json={"prompt": ["a", "b"], "max_tokens": 3})
+    assert response.status_code == 400
+
+
+def test_stalled_generation_times_out_and_cancels():
+    tokenizer = AutoTokenizer.from_pretrained("sshleifer/tiny-gpt2")
+    scheduler = _StalledScheduler()
+    client = TestClient(create_app(scheduler=scheduler, tokenizer=tokenizer, request_timeout_s=0.2))
+    response = client.post("/v1/completions", json={"prompt": "hello", "max_tokens": 3})
+    assert response.status_code == 504
+    assert len(scheduler.cancelled) == 1
+
+
+def test_failed_generation_returns_server_error():
+    tokenizer = AutoTokenizer.from_pretrained("sshleifer/tiny-gpt2")
+    client = TestClient(create_app(scheduler=_FailingScheduler(), tokenizer=tokenizer))
+    response = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]})
+    assert response.status_code == 500
+    assert "simulated device error" in response.json()["detail"]
+
+    stream = client.post("/v1/completions", json={"prompt": "hi", "stream": True})
+    assert stream.status_code == 200
+    assert "simulated device error" in stream.text
+    assert stream.text.strip().endswith("data: [DONE]")
+
+
+def test_server_with_event_driven_scheduler_thread():
+    tokenizer = AutoTokenizer.from_pretrained("sshleifer/tiny-gpt2")
+    backend = PyTorchBackend(device=get_device("cpu"))
+    backend.load_model("sshleifer/tiny-gpt2")
+    scheduler = ContinuousBatchingScheduler(backend, KVCacheManager(), eos_token_id=tokenizer.eos_token_id)
+    thread = threading.Thread(target=scheduler.run_forever, daemon=True)
+    thread.start()
+    try:
+        client = TestClient(create_app(scheduler=scheduler, tokenizer=tokenizer))
+        response = client.post("/v1/completions", json={"prompt": "Hello", "max_tokens": 4, "temperature": 0})
+        assert response.status_code == 200
+        assert response.json()["usage"]["completion_tokens"] >= 1
+    finally:
+        scheduler.shutdown()
+        thread.join(timeout=30)
+    assert not thread.is_alive()
+
+
+def test_over_context_prompt_is_a_client_error():
+    tokenizer = AutoTokenizer.from_pretrained("sshleifer/tiny-gpt2")
+    backend = PyTorchBackend(device=get_device("cpu"))
+    backend.load_model("sshleifer/tiny-gpt2")
+    scheduler = ContinuousBatchingScheduler(backend, KVCacheManager(), eos_token_id=tokenizer.eos_token_id)
+    thread = threading.Thread(target=scheduler.run_forever, daemon=True)
+    thread.start()
+    try:
+        client = TestClient(create_app(scheduler=scheduler, tokenizer=tokenizer))
+        response = client.post("/v1/completions", json={"prompt": "word " * 1100, "max_tokens": 4})
+        assert response.status_code == 400
+        assert "context" in response.json()["detail"]
+    finally:
+        scheduler.shutdown()
+        thread.join(timeout=30)

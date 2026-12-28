@@ -17,7 +17,7 @@ keywords = [
     "pytorch",
     "kv-cache",
     "continuous-batching",
-    "paged-attention",
+    "paged-kv-cache",
     "tensor-parallelism",
     "quantization",
     "speculative-decoding",

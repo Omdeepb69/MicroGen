@@ -84,3 +84,34 @@ def test_prefix_cache_clear():
     assert cache.size == 1
     cache.clear()
     assert cache.size == 0
+
+
+def test_snapshot_and_restore_are_isolated_from_later_decoding():
+    import torch
+    from microgen.caching import restore_prefix, snapshot_prefix
+
+    source = KVCacheState()
+    keys = torch.randn(1, 2, 5, 4)
+    source.update(keys, keys * 2, 0)
+    snapshot = snapshot_prefix(source, 3)
+
+    destination = KVCacheState()
+    restore_prefix(snapshot, destination, 3)
+    destination.update(torch.ones(1, 2, 1, 4), torch.ones(1, 2, 1, 4), 0)
+    source.update(torch.ones(1, 2, 1, 4), torch.ones(1, 2, 1, 4), 0)
+
+    snap_k, snap_v = snapshot.get_layer(0)
+    torch.testing.assert_close(snap_k, keys[..., :3, :])
+    torch.testing.assert_close(snap_v, keys[..., :3, :] * 2)
+    assert destination.get_seq_length() == 4
+
+
+def test_match_prefix_survives_eviction_of_same_length_entries():
+    cache = PrefixKVCache(max_capacity=2)
+    first, second, third = KVCacheState(), KVCacheState(), KVCacheState()
+    cache.insert([1, 2], first)
+    cache.insert([3, 4], second)
+    cache.insert([5, 6], third)  # evicts [1, 2]
+    assert cache.match_prefix([1, 2, 9]) is None
+    assert cache.match_prefix([3, 4, 9]) == (2, second)
+    assert cache.match_prefix([5, 6]) == (2, third)

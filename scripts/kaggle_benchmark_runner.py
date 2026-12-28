@@ -34,10 +34,14 @@ except Exception:
         pass
 from typing import Dict, Any, List, Tuple, Optional
 
+from _provenance import code_provenance, use_repo_checkout
+
+use_repo_checkout()
+
 from microgen.devices import get_device, Device
 from microgen.backends import PyTorchBackend, QuantizedPyTorchBackend, TensorParallelPyTorchBackend
-from microgen.runtime import KVCacheState, PagedKVCacheAllocator
-from microgen.caching import PrefixKVCache
+from microgen.runtime import KVCacheState, PagedKVCache, PagedKVPool, batched_forward
+from microgen.caching import restore_prefix, snapshot_prefix
 from microgen.scheduler.speculative import SpeculativeEngine
 
 
@@ -61,6 +65,11 @@ def get_vram_metrics(device_index: int = 0) -> Tuple[float, float]:
         res_mb = torch.cuda.max_memory_reserved(device_index) / (1024.0 * 1024.0)
         return round(alloc_mb, 2), round(res_mb, 2)
     return 0.0, 0.0
+
+
+def _fmt_ms(value: Optional[float]) -> str:
+    """Format a latency in ms, or 'n/a' when it was not measured."""
+    return "n/a" if value is None else f"{value:.2f} ms"
 
 
 def generate_html_report(results: Dict[str, Any], output_path: str = "microgen_benchmark_report.html") -> None:
@@ -332,8 +341,8 @@ def generate_html_report(results: Dict[str, Any], output_path: str = "microgen_b
                             <span class="tag {tag_cls}">{backend_name}</span>
                             {"<br><small style='color:#a1a1aa;'>Acceptance Rate: " + str(metrics.get('acceptance_rate_pct')) + "%</small>" if "acceptance_rate_pct" in metrics else ""}
                         </td>
-                        <td class="mono">{metrics.get('ttft_ms_median', 0):.2f} ms ({metrics.get('ttft_ms_p95', 0):.2f} ms)</td>
-                        <td class="mono">{metrics.get('itl_ms_median', 0):.2f} ms ({metrics.get('itl_ms_p95', 0):.2f} ms)</td>
+                        <td class="mono">{_fmt_ms(metrics.get('ttft_ms_median'))} ({_fmt_ms(metrics.get('ttft_ms_p95'))})</td>
+                        <td class="mono">{_fmt_ms(metrics.get('itl_ms_median'))} ({_fmt_ms(metrics.get('itl_ms_p95'))})</td>
                         <td>
                             <span class="mono">{metrics.get('decode_tps_median', 0):.1f} tok/s</span>
                             <div class="bar-container"><div class="bar-fill" style="width: {pct}%;"></div></div>
@@ -402,6 +411,15 @@ def generate_html_report(results: Dict[str, Any], output_path: str = "microgen_b
     print(f"[+] Clean research HTML report written to: {output_path}")
 
 
+def _no_release(cache: Any) -> None:
+    """Default release hook: contiguous caches are freed by garbage collection."""
+
+
+def _greedy(backend: PyTorchBackend):  # type: ignore[no-untyped-def]
+    """Greedy sampler, so every backend generates the same token sequence for timing."""
+    return lambda logits: backend.sample(logits, temperature=0.0)
+
+
 def benchmark_single_backend_trials(
     backend_fn,
     input_ids: torch.Tensor,
@@ -421,6 +439,7 @@ def benchmark_single_backend_trials(
             dec_logits, cache = backend_fn["decode"](current_token, cache=cache)
             current_token = backend_fn["sample"](dec_logits)
         sync_device(device)
+        backend_fn.get("release", _no_release)(cache)
 
     cleanup_memory()
 
@@ -447,6 +466,7 @@ def benchmark_single_backend_trials(
             decode_step_times.append((time.perf_counter() - t_dec0) * 1000.0)
             current_token = backend_fn["sample"](dec_logits)
 
+        backend_fn.get("release", _no_release)(cache)
         avg_itl = float(np.mean(decode_step_times)) if decode_step_times else 0.0
         decode_tps = 1000.0 / avg_itl if avg_itl > 0 else 0.0
 
@@ -500,7 +520,7 @@ def benchmark_model(
     fp32_fns = {
         "prefill": lambda ids: fp32_backend.prefill(ids),
         "decode": lambda tok, cache: fp32_backend.decode(tok, cache=cache),
-        "sample": lambda log: fp32_backend.sample(log),
+        "sample": _greedy(fp32_backend),
     }
     m_base = benchmark_single_backend_trials(fp32_fns, input_ids, device, gen_tokens=gen_tokens, n_trials=n_trials)
     m_base["speedup_vs_baseline"] = 1.0
@@ -514,7 +534,7 @@ def benchmark_model(
     quant_fns = {
         "prefill": lambda ids: quant_backend.prefill(ids),
         "decode": lambda tok, cache: quant_backend.decode(tok, cache=cache),
-        "sample": lambda log: quant_backend.sample(log),
+        "sample": _greedy(quant_backend),
     }
     m_quant = benchmark_single_backend_trials(quant_fns, input_ids, device, gen_tokens=gen_tokens, n_trials=n_trials)
     m_quant["speedup_vs_baseline"] = round(m_quant["decode_tps_median"] / base_tps, 2) if base_tps > 0 else 1.0
@@ -525,7 +545,7 @@ def benchmark_model(
     dyn_kv_fns = {
         "prefill": lambda ids: quant_backend.prefill(ids, cache=KVCacheState(quantize_kv=True)),
         "decode": lambda tok, cache: quant_backend.decode(tok, cache=cache),
-        "sample": lambda log: quant_backend.sample(log),
+        "sample": _greedy(quant_backend),
     }
     m_dyn_kv = benchmark_single_backend_trials(dyn_kv_fns, input_ids, device, gen_tokens=gen_tokens, n_trials=n_trials)
     m_dyn_kv["speedup_vs_baseline"] = round(m_dyn_kv["decode_tps_median"] / base_tps, 2) if base_tps > 0 else 1.0
@@ -538,43 +558,51 @@ def benchmark_model(
     tp_fns = {
         "prefill": lambda ids: tp_backend.prefill(ids),
         "decode": lambda tok, cache: tp_backend.decode(tok, cache=cache),
-        "sample": lambda log: tp_backend.sample(log),
+        "sample": _greedy(tp_backend),
     }
     m_tp = benchmark_single_backend_trials(tp_fns, input_ids, device, gen_tokens=gen_tokens, n_trials=n_trials)
     m_tp["speedup_vs_baseline"] = round(m_tp["decode_tps_median"] / base_tps, 2) if base_tps > 0 else 1.0
     m_tp["tp_topology"] = tp_topology
     backends_results[f"Tensor Parallel (TP={tp_world_size})"] = m_tp
 
-    # 5. Paged KV Cache Memory Allocator
-    print(f"--> [{model_name}] Benchmarking: Paged KV Cache Allocator...")
-    paged_allocator = PagedKVCacheAllocator(num_blocks=64, block_size=16)
-    block_table = paged_allocator.allocate_sequence(sequence_id="bench_req_1", prompt_token_count=16)
+    # 5. Paged KV cache: K/V stored in a shared block pool, gathered for attention each step.
+    print(f"--> [{model_name}] Benchmarking: Paged KV Cache (block pool)...")
+    paged_pool = PagedKVPool(num_blocks=(input_ids.shape[1] + gen_tokens) // 16 + 2, block_size=16)
     paged_fns = {
-        "prefill": lambda ids: fp32_backend.prefill(ids),
-        "decode": lambda tok, cache: (paged_allocator.append_token(block_table), fp32_backend.decode(tok, cache=cache))[1],
-        "sample": lambda log: fp32_backend.sample(log),
+        "prefill": lambda ids: fp32_backend.prefill(ids, cache=PagedKVCache(paged_pool, "bench")),
+        "decode": lambda tok, cache: fp32_backend.decode(tok, cache=cache),
+        "sample": _greedy(fp32_backend),
+        "release": lambda cache: cache.release(),
     }
     m_paged = benchmark_single_backend_trials(paged_fns, input_ids, device, gen_tokens=gen_tokens, n_trials=n_trials)
     m_paged["speedup_vs_baseline"] = round(m_paged["decode_tps_median"] / base_tps, 2) if base_tps > 0 else 1.0
-    paged_allocator.free_sequence(block_table)
-    backends_results["Paged KV Cache Allocator"] = m_paged
+    backends_results["Paged KV Cache"] = m_paged
 
-    # 6. Prefix KV Cache State Reuse
-    print(f"--> [{model_name}] Benchmarking: Prefix KV Cache Reuse...")
-    prefix_cache_mgr = PrefixKVCache(max_capacity=32)
-    prefix_tokens = input_ids[0].tolist()
-    _, dummy_cache = fp32_backend.prefill(input_ids)
-    prefix_cache_mgr.insert(prefix_tokens, dummy_cache)
-    match_res = prefix_cache_mgr.match_prefix(prefix_tokens)
-    reused_kv = match_res[1] if match_res is not None else None
+    # 6. Prefix reuse: all but the last prompt token come from a cached snapshot, so TTFT is
+    # the snapshot copy plus a one-token forward. Measures the 100%-overlap best case.
+    print(f"--> [{model_name}] Benchmarking: Prefix KV Cache Reuse (100% overlap)...")
+    if input_ids.shape[1] < 2:
+        raise ValueError("Prefix reuse benchmark needs a prompt of at least 2 tokens.")
+    reuse_len = input_ids.shape[1] - 1
+    warm_cache = KVCacheState()
+    fp32_backend.prefill(input_ids[:, :reuse_len], cache=warm_cache)
+    prefix_snapshot = snapshot_prefix(warm_cache, reuse_len)
+
+    def _prefill_from_prefix(ids: torch.Tensor) -> Tuple[torch.Tensor, Any]:
+        cache = KVCacheState()
+        restore_prefix(prefix_snapshot, cache, reuse_len)
+        return fp32_backend.prefill(ids[:, reuse_len:], cache=cache)
 
     prefix_fns = {
-        "prefill": lambda ids: fp32_backend.prefill(ids, cache=reused_kv),
+        "prefill": _prefill_from_prefix,
         "decode": lambda tok, cache: fp32_backend.decode(tok, cache=cache),
-        "sample": lambda log: fp32_backend.sample(log),
+        "sample": _greedy(fp32_backend),
     }
     m_prefix = benchmark_single_backend_trials(prefix_fns, input_ids, device, gen_tokens=gen_tokens, n_trials=n_trials)
     m_prefix["speedup_vs_baseline"] = round(m_prefix["decode_tps_median"] / base_tps, 2) if base_tps > 0 else 1.0
+    m_prefix["ttft_speedup_vs_baseline"] = (
+        round(m_base["ttft_ms_median"] / m_prefix["ttft_ms_median"], 2) if m_prefix["ttft_ms_median"] > 0 else None
+    )
     backends_results["Prefix KV Cache Reuse"] = m_prefix
 
     # 7. Speculative Decoding Engine
@@ -587,7 +615,7 @@ def benchmark_model(
     for _ in range(n_trials):
         sync_device(device)
         t0 = time.perf_counter()
-        spec_result = spec_engine.generate(input_ids, max_new_tokens=gen_tokens)
+        spec_result = spec_engine.generate(input_ids, max_new_tokens=gen_tokens, temperature=0.0)
         sync_device(device)
         tot_sec = time.perf_counter() - t0
         spec_times.append(tot_sec)
@@ -598,13 +626,15 @@ def benchmark_model(
     avg_itl = (med_sec * 1000.0) / gen_tokens
     peak_alloc_mb, peak_res_mb = get_vram_metrics(0)
 
+    # The speculative engine reports end-to-end time only: TTFT is not measured, and the
+    # "ITL" is total time / tokens. Its percentile columns are not separate measurements.
     backends_results["Speculative Decoding Engine"] = {
-        "ttft_ms_median": round(avg_itl, 2),
-        "ttft_ms_p95": round(avg_itl, 2),
+        "ttft_ms_median": None,
+        "ttft_ms_p95": None,
         "itl_ms_median": round(avg_itl, 2),
-        "itl_ms_p95": round(avg_itl, 2),
+        "itl_ms_p95": None,
         "decode_tps_median": round(spec_tps, 2),
-        "decode_tps_p95": round(spec_tps, 2),
+        "decode_tps_p95": None,
         "speedup_vs_baseline": round(spec_tps / base_tps, 2) if base_tps > 0 else 1.0,
         "peak_allocated_mb": peak_alloc_mb,
         "peak_reserved_mb": peak_res_mb,
@@ -637,41 +667,37 @@ def run_concurrency_sweep(model_name: str = "sshleifer/tiny-gpt2") -> Dict[str, 
     for b in batch_sizes:
         cleanup_memory()
         prompt = "MicroGen engine performance evaluation " * 2
-        input_ids = tokenizer([prompt] * b, return_tensors="pt").input_ids
+        input_ids = tokenizer([prompt], return_tensors="pt").input_ids
 
-        # Standard Cache
-        sync_device(device)
-        t0 = time.perf_counter()
-        logits, cache = backend.prefill(input_ids)
-        current_tokens = backend.sample(logits)
-        for _ in range(8):
-            logits, cache = backend.decode(current_tokens, cache=cache)
-            current_tokens = backend.sample(logits)
-        sync_device(device)
-        sec_std = time.perf_counter() - t0
-        std_tps = (b * 8) / sec_std if sec_std > 0 else 0.0
+        prompt_ids = input_ids[0].tolist()
+        steps = 8
+
+        def _run_batch(caches: List[Any]) -> float:
+            sync_device(device)
+            t0 = time.perf_counter()
+            logits = batched_forward(backend, caches, [prompt_ids] * b)
+            tokens = backend.sample(logits, temperature=0.0)[:, 0].tolist()
+            for _ in range(steps):
+                logits = batched_forward(backend, caches, [[t] for t in tokens])
+                tokens = backend.sample(logits, temperature=0.0)[:, 0].tolist()
+            sync_device(device)
+            return time.perf_counter() - t0
+
+        # Contiguous per-request caches, batched through one forward per step.
+        sec_std = _run_batch([KVCacheState() for _ in range(b)])
+        std_tps = (b * steps) / sec_std if sec_std > 0 else 0.0
         std_alloc_mb, _ = get_vram_metrics(0)
 
-        # Paged Cache Allocator
+        # Paged per-request caches drawing blocks from one shared pool.
         cleanup_memory()
-        paged_allocator = PagedKVCacheAllocator(num_blocks=256, block_size=16)
-        block_tables = [paged_allocator.allocate_sequence(f"seq_{i}", 16) for i in range(b)]
-        sync_device(device)
-        t0 = time.perf_counter()
-        logits, cache = backend.prefill(input_ids)
-        current_tokens = backend.sample(logits)
-        for _ in range(8):
-            for bt in block_tables:
-                paged_allocator.append_token(bt)
-            logits, cache = backend.decode(current_tokens, cache=cache)
-            current_tokens = backend.sample(logits)
-        sync_device(device)
-        sec_paged = time.perf_counter() - t0
-        paged_tps = (b * 8) / sec_paged if sec_paged > 0 else 0.0
+        blocks_per_seq = (len(prompt_ids) + steps + 1) // 16 + 1
+        pool = PagedKVPool(num_blocks=b * blocks_per_seq, block_size=16)
+        paged_caches = [PagedKVCache(pool, f"seq_{i}") for i in range(b)]
+        sec_paged = _run_batch(paged_caches)
+        paged_tps = (b * steps) / sec_paged if sec_paged > 0 else 0.0
         paged_alloc_mb, _ = get_vram_metrics(0)
-
-        for bt in block_tables:
-            paged_allocator.free_sequence(bt)
+        for cache in paged_caches:
+            cache.release()
 
         rows.append({
             "batch_size": b,
@@ -714,6 +740,7 @@ def main() -> None:
     overall_results: Dict[str, Any] = {
         "benchmark_metadata": {
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "code": code_provenance(),
             "cuda_available": torch.cuda.is_available(),
             "device_count": num_gpus,
             "device_name": device_name,
@@ -755,8 +782,8 @@ def main() -> None:
         print(f"{'Engine Feature / Backend':<32} | {'TTFT Med (p95)':<16} | {'ITL Med (p95)':<16} | {'Decode TPS':<10} | {'Speedup':<8} | {'Alloc VRAM':<10} | {'Res VRAM':<10}")
         print("-" * 115)
         for b_name, m in m_data["backends"].items():
-            ttft_str = f"{m['ttft_ms_median']:.1f} ({m['ttft_ms_p95']:.1f})"
-            itl_str = f"{m['itl_ms_median']:.1f} ({m['itl_ms_p95']:.1f})"
+            ttft_str = f"{_fmt_ms(m['ttft_ms_median'])} ({_fmt_ms(m['ttft_ms_p95'])})"
+            itl_str = f"{_fmt_ms(m['itl_ms_median'])} ({_fmt_ms(m['itl_ms_p95'])})"
             speedup_str = f"{m['speedup_vs_baseline']:.2f}x"
             alloc_str = f"{m['peak_allocated_mb']:.1f} MB"
             res_str = f"{m['peak_reserved_mb']:.1f} MB"

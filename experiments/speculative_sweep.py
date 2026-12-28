@@ -69,6 +69,7 @@ def create_target_only_execution_fn(
             "tpot_ms": total_tpot_ms / num_reqs if num_reqs > 0 else 0.0,
             "generated_tokens": total_generated_tokens,
             "total_latency_ms": tot_latency_ms,
+            "e2e_ms_per_token": tot_latency_ms / max(1, total_generated_tokens),
             "acceptance_rate": 1.0,
         }
 
@@ -103,17 +104,28 @@ def create_speculative_execution_fn(
         acceptance_rates = []
         t0_start = time.perf_counter()
 
+        total_tpot_ms = 0.0
         for req in workload.requests:
             prompt_tensor = torch.tensor([req.prompt_ids], dtype=torch.long, device=device_obj.torch_device)
-            t0_req = time.perf_counter()
-            spec_result = engine.generate(prompt_tensor, max_new_tokens=req.max_new_tokens)
-            device_obj.synchronize()
-            t1_req = time.perf_counter()
 
-            req_latency_ms = (t1_req - t0_req) * 1000.0
-            # Rough estimate of TTFT as first step latency portion
-            total_ttft_ms += req_latency_ms / (spec_result.num_steps if spec_result.num_steps > 0 else 1)
-            total_generated_tokens += len(spec_result.output_ids) - req.prompt_len
+            # TTFT measured directly: a one-token speculative run (prefill of both models + one round).
+            device_obj.synchronize()
+            t0_first = time.perf_counter()
+            engine.generate(prompt_tensor, max_new_tokens=1, temperature=0.0)
+            device_obj.synchronize()
+            ttft_ms = (time.perf_counter() - t0_first) * 1000.0
+
+            device_obj.synchronize()
+            t0_req = time.perf_counter()
+            spec_result = engine.generate(prompt_tensor, max_new_tokens=req.max_new_tokens, temperature=0.0)
+            device_obj.synchronize()
+            req_latency_ms = (time.perf_counter() - t0_req) * 1000.0
+
+            generated = len(spec_result.output_ids) - req.prompt_len
+            total_ttft_ms += ttft_ms
+            # Estimate: the full run's time after its first token, spread over the remaining tokens.
+            total_tpot_ms += max(0.0, req_latency_ms - ttft_ms) / max(1, generated - 1)
+            total_generated_tokens += generated
             acceptance_rates.append(spec_result.acceptance_rate)
 
         t1_end = time.perf_counter()
@@ -123,9 +135,11 @@ def create_speculative_execution_fn(
 
         return {
             "ttft_ms": total_ttft_ms / num_reqs,
-            "tpot_ms": tot_latency_ms / max(1, total_generated_tokens),
+            "tpot_ms": total_tpot_ms / num_reqs,
             "generated_tokens": total_generated_tokens,
+            # Wall time includes the extra TTFT probe runs; compare e2e_ms_per_token instead.
             "total_latency_ms": tot_latency_ms,
+            "e2e_ms_per_token": (tot_latency_ms - total_ttft_ms) / max(1, total_generated_tokens),
             "acceptance_rate": mean_acc_rate,
         }
 

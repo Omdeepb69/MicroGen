@@ -61,8 +61,9 @@ class WorkloadGenerator:
     exact token counts and sequence bounds.
     """
 
-    def __init__(self, tokenizer_name_or_path: str = "sshleifer/tiny-gpt2"):
+    def __init__(self, tokenizer_name_or_path: str = "sshleifer/tiny-gpt2", trust_remote_code: bool = False):
         self.tokenizer_name = tokenizer_name_or_path
+        self.trust_remote_code = trust_remote_code
         self._tokenizer: Optional[PreTrainedTokenizerBase] = None
 
     @property
@@ -70,7 +71,7 @@ class WorkloadGenerator:
         if self._tokenizer is None:
             self._tokenizer = AutoTokenizer.from_pretrained(
                 self.tokenizer_name,
-                trust_remote_code=True,
+                trust_remote_code=self.trust_remote_code,
             )
             if self._tokenizer.pad_token is None:
                 self._tokenizer.pad_token = self._tokenizer.eos_token

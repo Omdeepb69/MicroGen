@@ -16,8 +16,9 @@ from microgen.backends.quantized import QuantizedPyTorchBackend
 from microgen.caching.prefix_cache import PrefixKVCache
 from microgen.devices.cpu import CPUDevice
 from microgen.devices.cuda import CUDADevice
-from microgen.runtime.kv_cache import KVCacheManager
-from microgen.runtime.paged_kv import PagedKVCacheAllocator
+from microgen.runtime.kv_cache import KVCacheState
+from microgen.runtime.paged_kv import PagedKVCache, PagedKVPool
+from experiments.request_runner import run_greedy_request, shared_prefix_length
 
 
 def evaluate_model_optimization(
@@ -42,60 +43,36 @@ def evaluate_model_optimization(
         backend.load_model(model_name)
 
     prefix_cache = PrefixKVCache(max_capacity=100) if use_prefix else None
-    paged_allocator = PagedKVCacheAllocator(num_blocks=128, block_size=16) if use_paged else None
+    cache_prefix_len = shared_prefix_length([req.prompt_ids for req in workload.requests]) if use_prefix else 0
+    block_size = 16
+    max_tokens = max(req.prompt_len + req.max_new_tokens for req in workload.requests)
+    paged_pool = PagedKVPool(num_blocks=max_tokens // block_size + 1, block_size=block_size) if use_paged else None
 
     total_ttft_ms = 0.0
     total_tpot_ms = 0.0
     total_tokens = 0
+    prefix_hits = 0
     t0_start = time.perf_counter()
 
-    for idx, req in enumerate(workload.requests):
-        prompt_tensor = torch.tensor([req.prompt_ids], dtype=torch.long, device=device_obj.torch_device)
-
-        t0_prefill = time.perf_counter()
-
-        cached_prefix_match = None
-        if prefix_cache is not None:
-            cached_prefix_match = prefix_cache.match_prefix(req.prompt_ids)
-
-        if cached_prefix_match is not None:
-            match_len, kv_cache = cached_prefix_match
-            logits = backend.model(prompt_tensor[:, -1:]).logits
-        else:
-            if use_paged and paged_allocator is not None:
-                block_table = paged_allocator.allocate_sequence(req.request_id, req.prompt_len)
-                logits, kv_cache = backend.prefill(prompt_tensor)
-            else:
-                logits, kv_cache = backend.prefill(prompt_tensor)
-
-            if prefix_cache is not None and kv_cache is not None:
-                prefix_cache.insert(req.prompt_ids, kv_cache)
-
-        device_obj.synchronize()
-        t1_prefill = time.perf_counter()
-        total_ttft_ms += (t1_prefill - t0_prefill) * 1000.0
-
-        curr_token = torch.argmax(logits, dim=-1, keepdim=True)
-        decode_times_ms = []
-
-        for step in range(req.max_new_tokens - 1):
-            t0_dec = time.perf_counter()
-            if use_paged and paged_allocator is not None and 'block_table' in locals():
-                paged_allocator.append_token(block_table)
-
-            logits, kv_cache = backend.decode(curr_token, cache=kv_cache)
-            device_obj.synchronize()
-            t1_dec = time.perf_counter()
-
-            decode_times_ms.append((t1_dec - t0_dec) * 1000.0)
-            curr_token = torch.argmax(logits, dim=-1, keepdim=True)
-
+    for req in workload.requests:
+        cache = PagedKVCache(paged_pool, req.request_id) if paged_pool is not None else KVCacheState()
+        try:
+            timing = run_greedy_request(
+                backend,
+                device_obj,
+                req.prompt_ids,
+                req.max_new_tokens,
+                cache,
+                prefix_cache=prefix_cache,
+                cache_prefix_len=cache_prefix_len,
+            )
+        finally:
+            if isinstance(cache, PagedKVCache):
+                cache.release()
+        total_ttft_ms += timing.ttft_ms
+        total_tpot_ms += timing.mean_tpot_ms
         total_tokens += req.max_new_tokens
-        if decode_times_ms:
-            total_tpot_ms += sum(decode_times_ms) / len(decode_times_ms)
-
-        if use_paged and paged_allocator is not None and 'block_table' in locals():
-            paged_allocator.free_sequence(block_table)
+        prefix_hits += int(timing.prefix_hit)
 
     t1_end = time.perf_counter()
     num_reqs = len(workload.requests)
@@ -108,6 +85,7 @@ def evaluate_model_optimization(
         "architecture_type": arch_type,
         "optimization": optimization,
         "ttft_ms": total_ttft_ms / max(1, num_reqs),
+        "prefix_hit_rate": prefix_hits / max(1, num_reqs),
         "tpot_ms": total_tpot_ms / max(1, num_reqs),
         "total_tokens": total_tokens,
         "total_latency_ms": (t1_end - t0_start) * 1000.0,

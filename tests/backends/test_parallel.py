@@ -78,11 +78,23 @@ def test_tensor_parallel_decode_pass():
 
 
 def test_tensor_parallel_memory_info():
+    # tiny-gpt2's hidden size (2) cannot be split across 4 ranks, so use a wider random GPT-2.
+    from transformers import GPT2Config, GPT2LMHeadModel
+
     device = CPUDevice()
     tp_backend = TensorParallelPyTorchBackend(world_size=4, devices=[device] * 4)
-    tp_backend.load_model(MODEL_NAME)
+    model = GPT2LMHeadModel(GPT2Config(n_layer=1, n_embd=16, n_head=4, vocab_size=32))
+    tp_backend.load_model("random-gpt2", model_instance=model)
 
     info = tp_backend.get_memory_usage()
     assert info["world_size"] == 4
     assert info["is_tensor_parallel"] is True
+    assert info["num_sharded_layers"] == 4
     assert len(info["ranks"]) == 4
+
+
+def test_tensor_parallel_rejects_dimension_smaller_than_world_size():
+    device = CPUDevice()
+    tp_backend = TensorParallelPyTorchBackend(world_size=4, devices=[device] * 4)
+    with pytest.raises(ValueError, match="across 4 ranks"):
+        tp_backend.load_model(MODEL_NAME)

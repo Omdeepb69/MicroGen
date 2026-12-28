@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import time
 
-from typing import List, Optional, Tuple
+from typing import List, Optional
 import torch
 
 from microgen.scheduler.queue import Request, RequestStatus
@@ -122,6 +122,7 @@ def update_requests_with_sampled_tokens(
         is_max_tokens = req.num_generated_tokens >= req.max_new_tokens
 
         if is_eos or is_max_tokens:
+            req.finish_reason = "stop" if is_eos else "length"
             req.status = RequestStatus.COMPLETED
             req.finish_time = current_time
             completed_ids.append(req.request_id)
